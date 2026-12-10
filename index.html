@@ -544,7 +544,29 @@ const offArr = () => Object.entries(D.off).map(([id, o]) => ({ id, ...o })).sort
 const paysArr = () => Object.entries(D.pays).map(([id, p]) => ({ id, ...p })).sort((a, b) => b.date.localeCompare(a.date) || (b.at || 0) - (a.at || 0));
 const shiftsOn = d => shiftsArr().filter(s => s.date === d);
 const offOn = d => offArr().filter(o => o.from <= d && d <= o.to);
+// Расчётный период: со дня после последней зарплаты по сегодня включительно.
+// Зарплата закрывает смены по дате «Оплачены смены по» (upTo), у старых выплат это дата выплаты.
+const paidUpTo = x => x.upTo || x.date;
+// Расчётные месяцы «от зарплаты до зарплаты», новые первыми. Последний (текущий) открыт и идёт по сегодня.
+function payPeriods(){
+  const t = today(), sal = paysArr().filter(x => x.kind === "salary").sort((a, b) => paidUpTo(a).localeCompare(paidUpTo(b)) || (a.at || 0) - (b.at || 0));
+  const first = shiftsArr()[0]; let from = first ? first.date : (sal[0] ? paidUpTo(sal[0]) : t); const out = [];
+  for (const x of sal) {
+    const to = paidUpTo(x);
+    if (to < from) { if (out.length) { out[out.length - 1].sals.push(x); continue; } from = to; }
+    out.push({ from, to, sals: [x], closed: true }); from = addDays(to, 1);
+  }
+  out.push({ from, to: t, sals: [], closed: false });
+  out.reverse();
+  // текущий период пуст (зарплату только что выдали): показываем закрытый
+  return out.length > 1 && out[0].from > out[0].to ? out.slice(1) : out;
+}
+const payPeriodLabel = P => P.closed ? `${rangeLabel(P.from, P.to)} ${pd(P.to).getFullYear()}` : P.from > P.to ? "Новый период" : `${rangeLabel(P.from, P.to)} · по сегодня`;
+// Какому расчётному периоду принадлежит выплата: зарплата по дате «оплачены смены по», аванс по дате выдачи.
+const payKey = x => x.kind === "salary" ? paidUpTo(x) : x.date;
+function periodOfPay(x, ps = payPeriods()){ const k = payKey(x); return ps.find(P => k >= P.from && (!P.closed || k <= P.to)) || null; }
 function period(mode, ref){
+  if (mode === "pay") { const ps = payPeriods(), i = Math.max(0, Math.min(ps.length - 1, +ref || 0)), P = ps[i]; return { from: P.from, to: P.to, label: payPeriodLabel(P), P, i, count: ps.length }; }
   if (mode === "week") { const a = weekStart(ref); return { from: a, to: addDays(a, 6), label: rangeLabel(a, addDays(a, 6)) }; }
   if (mode === "month") return { from: monthStart(ref), to: monthEnd(ref), label: monthTitle(ref) };
   return { from: "0000-01-01", to: "9999-12-31", label: "За всё время" };
@@ -564,6 +586,14 @@ function agg(p){
   A.paid = paysArr().filter(x => x.date >= p.from && x.date <= p.to).reduce((s, x) => s + +x.amount, 0);
   return A;
 }
+// Расчёт одного периода: начислено, перенос с прошлых периодов, авансы и зарплата внутри периода.
+// Для текущего (открытого) периода due всегда равен balance().due.
+function settleOf(P){
+  const t = today(); let earned = 0, n = 0, before = 0, paidBefore = 0, adv = 0, sal = 0;
+  for (const s of shiftsArr()) { if (s.date > t) continue; const v = calc(s).sum; if (s.date < P.from) before += v; else if (s.date <= P.to) { earned += v; n++; } }
+  for (const x of paysArr()) { const k = payKey(x), a = +x.amount; if (k < P.from) paidBefore += a; else if (!P.closed || k <= P.to) { if (x.kind === "salary") sal += a; else adv += a; } }
+  return { P, earned, n, carry: before - paidBefore, adv, sal, due: earned + before - paidBefore - adv - sal, future: shiftsArr().filter(s => s.date > t).length };
+}
 function balance(){
   const t = today(); let earned = 0;
   for (const s of shiftsArr()) if (s.date <= t) earned += calc(s).sum;
@@ -573,7 +603,7 @@ function balance(){
 
 /* =================== состояние интерфейса =================== */
 const UI = {
-  tab: "shifts", sub: "shift", cv: (() => { try { return localStorage.getItem("nanny.calview") === "list" ? "list" : "grid"; } catch (e) { return "grid"; } })(), cal: monthStart(today()), sel: today(), sm: "month", sref: today(),
+  tab: "shifts", sub: "shift", cv: (() => { try { return localStorage.getItem("nanny.calview") === "list" ? "list" : "grid"; } catch (e) { return "grid"; } })(), cal: monthStart(today()), sel: today(), sm: "pay", sref: today(), pidx: 0,
   form: { date: today(), kind: "day", start: "09:00", end: "18:00", sick: false, note: "" },
   of: { kind: "weekend", from: today(), to: today(), note: "" },
   scr: "welcome", jn: { link: "", role: "nanny", pin: "", err: "", data: null, url: "", room: "" },
@@ -713,7 +743,7 @@ function vCal(){
   h += `<div class="gh">Итоги за ${MON[pd(m).getMonth()]}</div><div class="grp">
     <div class="row"><span class="lb">Отработано смен</span><span class="val num">${A.n}</span></div>
     <div class="row"><span class="lb">Часов</span><span class="val num">${fH(A.h)}</span></div>
-    <div class="row"><span class="lb">Начислено</span><span class="val num">${fM(A.sum)}</span></div>
+    <div class="row"><span class="lb">Начислено${m.slice(0, 7) === today().slice(0, 7) ? "<small>по сегодня включительно</small>" : ""}</span><span class="val num">${fM(A.sum)}</span></div>
     ${A.planN ? `<div class="row"><span class="lb">Ещё запланировано</span><span class="val num">${A.planN} · ${fH(A.planH)}</span></div>` : ""}</div>`;
   h += `<div class="spacer"></div><div class="btns"><button class="btn gray" data-act="export" data-v="week">График недели картинкой</button><button class="btn gray" data-act="export" data-v="month">График месяца картинкой</button></div>`;
   return h;
@@ -725,7 +755,7 @@ function vRibbon(m){
   let h = "";
   for (let w = start; w <= end; w = addDays(w, 7)) {
     const we = addDays(w, 6), A = agg(period("week", w)), cnt = A.n + A.planN;
-    h += `<div class="wkh"><b>${rangeLabel(w, we)}</b><span>${cnt ? `${cnt} ${plural(cnt, "смена", "смены", "смен")} · ${fH(A.h + A.planH)}${A.sum ? " · " + fM(A.sum) : ""}` : "без смен"}</span></div><div class="grp">`;
+    h += `<div class="wkh"><b>${rangeLabel(w, we)}</b><span>${cnt ? [A.n ? `${A.n} ${plural(A.n, "смена", "смены", "смен")} · ${fH(A.h)} · ${fM(A.sum)}` : "", A.planN ? `план: ${A.planN} · ${fH(A.planH)}` : ""].filter(Boolean).join(" · ") : "без смен"}</span></div><div class="grp">`;
     for (let d = w; d <= we; d = addDays(d, 1)) {
       const sh = shiftsOn(d), of = offOn(d), out = d.slice(0, 7) !== m.slice(0, 7);
       let items = sh.map(s => { const c = calc(s);
@@ -741,19 +771,24 @@ function vRibbon(m){
 
 /* ---------- Статистика ---------- */
 function vStat(){
-  const p = period(UI.sm, UI.sref), A = agg(p), B = balance();
+  const p = period(UI.sm, UI.sm === "pay" ? UI.pidx : UI.sref), A = agg(p), B = balance(), B2 = settleOf(p.P || payPeriods()[0]);
   const tot = A.regSum + A.otSum + A.sickSum || 1;
   let h = lt(isMgr() ? "Статистика" : "Заработок", isMgr() ? esc(D.settings.name) : "", syncPill());
-  h += seg("sm", [["week", "Неделя"], ["month", "Месяц"], ["all", "Всё время"]], UI.sm, "segr");
-  if (UI.sm !== "all") h += `<div class="pnav"><button class="icbtn" data-act="per" data-v="-1">${IC.l}</button><b>${p.label}</b><button class="icbtn" data-act="per" data-v="1">${IC.r}</button></div>`;
+  h += seg("sm", [["pay", "Месяц"], ["week", "Неделя"], ["all", "Всё время"]], UI.sm, "segr");
+  if (UI.sm === "pay") h += `<div class="pnav"><button class="icbtn" data-act="per" data-v="-1" ${p.i >= p.count - 1 ? "disabled style=\"opacity:.3\"" : ""} aria-label="Прошлый период">${IC.l}</button><b>${p.label}</b><button class="icbtn" data-act="per" data-v="1" ${p.i ? "" : "disabled style=\"opacity:.3\""} aria-label="Следующий период">${IC.r}</button></div><div class="gf" style="text-align:center;padding-top:4px">${p.P.closed ? `Закрыт зарплатой ${p.P.sals.map(x => dLong(x.date)).join(", ")}` : "Рабочий месяц от зарплаты до зарплаты"}</div>`;
+  else if (UI.sm !== "all") h += `<div class="pnav"><button class="icbtn" data-act="per" data-v="-1">${IC.l}</button><b>${p.label}</b><button class="icbtn" data-act="per" data-v="1">${IC.r}</button></div>`;
   h += `<div class="spacer"></div><div class="kp">
-    <div class="k wide"><span>Начислено${UI.sm === "all" ? "" : " за период"}</span><b class="num">${fM(A.sum)}</b></div>
+    <div class="k wide"><span>${UI.sm === "pay" ? (p.P.closed ? "Начислено за период" : "Начислено по сегодня") : UI.sm === "all" ? "Начислено" : p.from <= today() && today() <= p.to ? "Начислено за период, по сегодня" : "Начислено за период"}</span><b class="num">${fM(A.sum)}</b></div>
     <div class="k"><span>Часов</span><b class="num">${fHx(A.h)}</b></div>
     <div class="k"><span>Смен</span><b class="num">${A.n}</b></div></div>`;
   h += `<div class="gh">По тарифам</div><div class="grp">
     <div class="row"><span class="ico">${IC.clock}</span><span class="lb">Обычные часы<small>${fH(A.reg)} · ${fM(D.settings.rates.base)}/ч</small></span><span class="val num">${fM(A.regSum)}</span></div>
     <div class="row"><span class="ico">${IC.up}</span><span class="lb">Переработка<small>${fH(A.ot)} · ${fM(D.settings.rates.over)}/ч</small></span><span class="val num">${fM(A.otSum)}</span></div>
     <div class="row"><span class="ico">${IC.heart}</span><span class="lb">Ребёнок болел<small>${fH(A.sickH)} · ${fM(D.settings.rates.sick)}/ч</small></span><span class="val num">${fM(A.sickSum)}</span></div></div>`;
+  if (UI.sm === "pay") h += `<div class="gh">Смены в расчёте</div><div class="grp">${A.list.length ? A.list.map(({ s, c }) => `<div class="row ${isMgr() ? "tap" : ""} ind" data-act="${isMgr() ? "editShift" : "viewShift"}" data-id="${s.id}">
+    <span class="ico"><i class="dot" style="background:${KCOL[s.kind]}"></i></span>
+    <span class="lb">${dLong(s.date)}, ${WD[wdi(s.date)].toLowerCase()}<small>${esc(sLabel(s))} · ${fH(c.h)}${c.ot ? ` · переработка ${fH(c.ot)}` : ""}${c.done ? "" : " · по норме"}</small></span>
+    ${s.sick ? `<span class="badge">болеет</span>` : ""}<span class="val num">${fM(c.sum)}</span></div>`).join("") : `<div class="empty">${p.P.closed ? "Смен в этом периоде нет" : "С последней зарплаты смен не было"}</div>`}</div>`;
   if (A.open) h += `<div class="gf">${A.open} ${plural(A.open, "смена", "смены", "смен")} без итога — посчитаны по норме.</div>`;
   const od = A.offDays;
   if (od.weekend || od.sick || od.vacation || A.planN) h += `<div class="gh">Ещё за период</div><div class="grp">
@@ -761,18 +796,28 @@ function vStat(){
     ${od.weekend ? `<div class="row"><span class="lb">Выходные</span><span class="val num">${od.weekend} ${plural(od.weekend, "день", "дня", "дней")}</span></div>` : ""}
     ${od.sick ? `<div class="row"><span class="lb">Больничный</span><span class="val num">${od.sick} ${plural(od.sick, "день", "дня", "дней")}</span></div>` : ""}
     ${od.vacation ? `<div class="row"><span class="lb">Отпуск</span><span class="val num">${od.vacation} ${plural(od.vacation, "день", "дня", "дней")}</span></div>` : ""}</div>`;
-  h += `<div class="gh">Расчёт</div><div class="slip">
-    <div class="sl"><span>Начислено всего</span><b class="num">${fM(B.earned)}</b></div>
-    <div class="sl"><span>Выплачено</span><b class="num">${B.paid ? "−" : ""}${fM(B.paid)}</b></div><hr>
-    <div class="tot"><span>${B.due >= 0 ? "К выплате сейчас" : "Выплачено сверх начисленного"}</span><b class="num"${B.due >= 0 ? "" : ' style="color:var(--tx)"'}>${fM(Math.abs(B.due))}</b></div></div>`;
+  const P = B2.P, closed = P.closed;
+  h += `<div class="gh">Расчёт · ${payPeriodLabel(P)}</div><div class="slip">
+    <div class="sl"><span>Начислено за ${B2.n} ${plural(B2.n, "смену", "смены", "смен")}</span><b class="num">${fM(B2.earned)}</b></div>
+    ${Math.round(B2.carry) ? `<div class="sl"><span>${B2.carry > 0 ? "Не доплачено в прошлом периоде" : "Переплата в прошлом периоде"}</span><b class="num">${B2.carry > 0 ? "+" : "−"}${fM(Math.abs(B2.carry))}</b></div>` : ""}
+    ${B2.adv ? `<div class="sl"><span>Авансы</span><b class="num">−${fM(B2.adv)}</b></div>` : ""}
+    ${B2.sal ? `<div class="sl"><span>Зарплата ${P.sals.map(x => dLong(x.date)).join(", ")}</span><b class="num">−${fM(B2.sal)}</b></div>` : ""}<hr>
+    <div class="tot"><span>${closed ? (Math.round(B2.due) === 0 ? "Рассчитались полностью" : B2.due > 0 ? "Осталось доплатить" : "Выплачено наперёд") : B2.due >= 0 ? "К выплате сейчас" : "Выплачено наперёд"}</span><b class="num"${B2.due >= 0 ? "" : ' style="color:var(--tx)"'}>${fM(Math.abs(B2.due))}</b></div></div>
+    <div class="gf">${closed ? `Остаток переносится в следующий период.${Math.round(B.due) !== Math.round(B2.due) ? ` Сейчас к выплате: <b>${fM(B.due)}</b>.` : ""}` : `Считаются смены по сегодня включительно${B2.future ? `. Запланированные после сегодня (${B2.future}) не входят: начислятся в свой день` : ""}.`}</div>`;
   if (isMgr()) h += `<div class="spacer"></div><div class="btns"><button class="btn" data-act="advance">Выдать аванс</button><button class="btn sec" data-act="payAll" ${B.due > 0 ? "" : "disabled"}>Выплатить всё</button></div>`;
-  const pays = paysArr();
+  const pays = paysArr(), allPs = payPeriods();
   h += `<div class="gh">Выплаты</div><div class="grp">${pays.length ? pays.slice(0, 30).map(x => `<div class="row ${isMgr() ? "tap" : ""}" ${isMgr() ? `data-act="editPay" data-id="${x.id}"` : ""}>
-    <span class="lb">${PAYK[x.kind] || "Выплата"}<small>${dLong(x.date)} ${pd(x.date).getFullYear()}${x.note ? " · " + esc(x.note) : ""}</small></span><span class="val num" style="color:var(--tx)">−${fM(x.amount)}</span>${isMgr() ? `<span class="chev">›</span>` : ""}</div>`).join("") : `<div class="empty">Выплат пока не было</div>`}</div>`;
+    <span class="lb">${PAYK[x.kind] || "Выплата"}<small>${dLong(x.date)} ${pd(x.date).getFullYear()} · ${payCover(x, allPs)}${x.note ? " · " + esc(x.note) : ""}</small></span><span class="val num" style="color:var(--tx)">−${fM(x.amount)}</span>${isMgr() ? `<span class="chev">›</span>` : ""}</div>`).join("") : `<div class="empty">Выплат пока не было</div>`}</div>`;
   h += `<div class="spacer"></div><button class="btn gray" data-act="export" data-v="pay">Расчёт картинкой</button>`;
   return h;
 }
 
+// «за смены 11 ноя – 10 дек» для зарплаты, «в счёт 11 ноя – 10 дек» для аванса
+function payCover(x, ps){
+  const P = periodOfPay(x, ps); if (!P) return x.kind === "salary" ? `за смены по ${dShort(paidUpTo(x))}` : "аванс";
+  const r = P.from > P.to ? `с ${dShort(P.from)}` : P.closed ? (P.from.slice(0, 7) === P.to.slice(0, 7) ? `${pd(P.from).getDate()}–${dShort(P.to)}` : `${dShort(P.from)} – ${dShort(P.to)}`) : `с ${dShort(P.from)}`;
+  return x.kind === "salary" ? `за смены ${P.from > P.to ? `по ${dShort(paidUpTo(x))}` : r}` : `в счёт ${r}`;
+}
 /* ---------- темы ---------- */
 const THEMES = [
   ["system", "Как в системе", null],
@@ -809,7 +854,7 @@ function themePicker(){
 }
 
 /* ---------- Ещё ---------- */
-const APP_VER = "2026.10.24 · точные минуты";
+const APP_VER = "2026.12.10 · месяц от зарплаты до зарплаты";
 const PWA = { deferred: null, standalone: () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true,
   ios: /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1), web: /^https?:$/.test(location.protocol) };
 function installBlock(){
@@ -1012,7 +1057,8 @@ const SHEETS = {
       <div class="gh">Сумма</div><div class="grp"><div class="row"><input class="val pin" style="letter-spacing:0;font-size:28px!important;font-weight:600" type="text" inputmode="decimal" data-bind="sh.x.amount" data-rs="1" value="${esc(x.amount)}" placeholder="0"></div>
       <div class="row" style="gap:8px;flex-wrap:wrap">${[[0.25, "25%"], [0.5, "50%"], [1, "Весь остаток"]].map(([k, l]) => `<button class="btn sm gray" data-act="payPart" data-v="${k}">${l}</button>`).join("")}</div></div>
       <div class="gf">${amt > 0 ? (left >= 0 ? `После выплаты останется: <b>${fM(left)}</b>` : `<span style="color:var(--day)">Это на ${fM(-left)} больше, чем наработано — разница учтётся в следующих сменах.</span>`) : "Введите сумму или выберите долю от остатка."}</div>
-      <div class="gh">Детали</div><div class="grp"><div class="row"><span class="lb">Дата</span><input class="val" type="date" data-bind="sh.x.date" value="${x.date}"></div>
+      <div class="gh">Детали</div><div class="grp"><div class="row"><span class="lb">Дата выплаты</span><input class="val" type="date" data-bind="sh.x.date" value="${x.date}"></div>
+      ${x.kind === "salary" ? `<div class="row"><span class="lb">Оплачены смены по<small>${(() => { const up = x.upTo || x.date || today(), P = s.id ? periodOfPay(D.pays[s.id]) : payPeriods().find(q => !q.closed), f = P && P.from <= up ? P.from : null; return `${f ? `закроет смены ${rangeLabel(f, up)}` : `закроет смены по ${dLong(up)}`}, дальше счёт с ${dLong(addDays(up, 1))}`; })()}</small></span><input class="val" type="date" data-bind="sh.x.upTo" data-rs="1" value="${x.upTo || x.date}"></div>` : ""}
       <div class="row"><input class="full" data-bind="sh.x.note" value="${esc(x.note || "")}" placeholder="Комментарий (необязательно)"></div></div>
       ${s.id ? `<div class="spacer"></div><div class="grp"><div class="row tap" data-act="delPay"><span class="lb danger" style="text-align:center">Удалить выплату</span></div></div>` : ""}`;
   },
@@ -1028,8 +1074,8 @@ const SHEETS = {
   },
   img(s){
     return `${seg("sh.kind", [["week", "Неделя"], ["month", "Месяц"], ["pay", "Зарплата"]], s.kind, "imgKind")}
-      <div class="pnav"><button class="icbtn" data-act="imgPer" data-v="-1">${IC.l}</button><b>${s.kind === "week" ? period("week", s.ref).label : s.kind === "month" ? monthTitle(s.ref) : (s.pm === "week" ? period("week", s.ref).label : monthTitle(s.ref))}</b><button class="icbtn" data-act="imgPer" data-v="1">${IC.r}</button></div>
-      ${s.kind === "pay" ? `<div style="padding-top:12px">${seg("sh.pm", [["month", "За месяц"], ["week", "За неделю"]], s.pm, "imgKind")}</div>` : ""}
+      ${s.kind === "pay" ? `<div style="padding-top:12px">${seg("sh.pm", [["pay", "Месяц (от ЗП до ЗП)"], ["week", "Неделя"]], s.pm, "imgKind")}</div>` : ""}
+      ${s.kind === "pay" && s.pm === "pay" ? (() => { const q = period("pay", s.pidx); return `<div class="pnav"><button class="icbtn" data-act="imgPer" data-v="-1" ${q.i >= q.count - 1 ? "disabled style=\"opacity:.3\"" : ""}>${IC.l}</button><b>${q.label}</b><button class="icbtn" data-act="imgPer" data-v="1" ${q.i ? "" : "disabled style=\"opacity:.3\""}>${IC.r}</button></div>`; })() : `<div class="pnav"><button class="icbtn" data-act="imgPer" data-v="-1">${IC.l}</button><b>${s.kind === "week" ? period("week", s.ref).label : s.kind === "month" ? monthTitle(s.ref) : (s.pm === "week" ? period("week", s.ref).label : monthTitle(s.ref))}</b><button class="icbtn" data-act="imgPer" data-v="1">${IC.r}</button></div>`}
       <div class="spacer"></div><img class="prev" id="imgPrev" alt="Картинка">
       <div class="spacer"></div><div class="btns"><button class="btn" data-act="imgShare">${IC.share.replace("<svg", '<svg width="20" height="20"')}${navigator.canShare ? "Поделиться" : "Скачать"}</button><button class="btn sec" data-act="imgCopy">Копировать</button></div>
       ${navigator.canShare ? `<div class="spacer"></div><button class="btn gray" data-act="imgSave">Скачать файл</button>` : ""}
@@ -1115,9 +1161,13 @@ function imgPay(pm, ref){
   const p = period(pm, ref), A = agg(p), B = balance(), rowH = 40;
   const list = A.list, tblH = 44 + Math.max(1, list.length) * rowH + 8;
   const sumRows = [["Обычные часы", fH(A.reg), A.regSum], ["Переработка", fH(A.ot), A.otSum], ["Ребёнок болел", fH(A.sickH), A.sickSum]];
-  const h = 100 + tblH + 16 + (sumRows.length * 40 + 56) + 16 + 128 + 44;
+  const ST = pm === "pay" ? settleOf(p.P) : null, payLines = pm === "pay"
+    ? [...(Math.round(ST.carry) ? [[ST.carry > 0 ? "Не доплачено в прошлом периоде" : "Переплата в прошлом периоде", (ST.carry > 0 ? "+" : "−") + fM(Math.abs(ST.carry))]] : []), ["Авансы", ST.adv ? "−" + fM(ST.adv) : fM(0)], ...(ST.sal ? [[`Зарплата ${p.P.sals.map(q => dShort(q.date)).join(", ")}`, "−" + fM(ST.sal)]] : [])]
+    : [["Выплачено за период", fM(A.paid)], ["Всего выплачено", fM(B.paid)]];
+  const due = pm === "pay" ? ST.due : B.due, dueLbl = pm === "pay" && p.P.closed ? (Math.round(due) === 0 ? "Рассчитались полностью" : due > 0 ? "Осталось доплатить" : "Выплачено наперёд") : due >= 0 ? "К выплате" : "Выплачено наперёд", sepY = 30 + 24 * (payLines.length - 1) + 16, payH = sepY + 58;
+  const h = 100 + tblH + 16 + (sumRows.length * 40 + 56) + 16 + payH + 44;
   const [c, x] = mkCanvas(h);
-  header(x, "Расчёт зарплаты", `${p.label}${pm === "week" ? " " + pd(p.to).getFullYear() : ""} · ${D.settings.name}`);
+  header(x, "Расчёт зарплаты", `${pm === "pay" ? (p.P.closed ? p.label : p.from > p.to ? "Новый период" : `${rangeLabel(p.from, p.to)} ${pd(p.to).getFullYear()}, по сегодня`) : p.label}${pm === "week" ? " " + pd(p.to).getFullYear() : ""} · ${D.settings.name}`);
   let y = 100; rr(x, 16, y, IMG.W - 32, tblH, 16, IMG.card);
   const cx = [32, 140, 360, IMG.W - 32];
   tx(x, "ДАТА", cx[0], y + 28, F(600, 11), IMG.mu); tx(x, "СМЕНА", cx[1], y + 28, F(600, 11), IMG.mu); tx(x, "ЧАСЫ", cx[2], y + 28, F(600, 11), IMG.mu, "right"); tx(x, "СУММА", cx[3], y + 28, F(600, 11), IMG.mu, "right");
@@ -1138,15 +1188,14 @@ function imgPay(pm, ref){
   const Yt = y + 8 + sumRows.length * 40; x.fillStyle = IMG.sep; x.fillRect(32, Yt, IMG.W - 64, 1);
   tx(x, "Начислено", 32, Yt + 32, F(600, 17), IMG.tx); tx(x, fH(A.h), 330, Yt + 32, F(600, 14), IMG.mu, "right"); tx(x, fM(A.sum), IMG.W - 32, Yt + 32, F(600, 19), IMG.tx, "right");
   y += sh2 + 16;
-  rr(x, 16, y, IMG.W - 32, 128, 16, IMG.accBg);
-  tx(x, "Выплачено за период", 32, y + 30, F(500, 14), IMG.onacc); tx(x, fM(A.paid), IMG.W - 32, y + 30, F(600, 15), IMG.onacc, "right");
-  tx(x, "Всего выплачено", 32, y + 54, F(500, 14), IMG.onacc); tx(x, fM(B.paid), IMG.W - 32, y + 54, F(600, 15), IMG.onacc, "right");
-  x.fillStyle = hexA(IMG.onacc, .35); x.fillRect(32, y + 70, IMG.W - 64, 1);
-  tx(x, B.due >= 0 ? "Остаток к выплате" : "Выплачено наперёд", 32, y + 106, F(600, 16), IMG.onacc); tx(x, fM(Math.abs(B.due)), IMG.W - 32, y + 108, F(600, 26), IMG.onacc, "right");
+  rr(x, 16, y, IMG.W - 32, payH, 16, IMG.accBg);
+  payLines.forEach(([l, v], i) => { tx(x, l, 32, y + 30 + 24 * i, F(500, 14), IMG.onacc); tx(x, v, IMG.W - 32, y + 30 + 24 * i, F(600, 15), IMG.onacc, "right"); });
+  x.fillStyle = hexA(IMG.onacc, .35); x.fillRect(32, y + sepY, IMG.W - 64, 1);
+  tx(x, dueLbl, 32, y + sepY + 36, F(600, 16), IMG.onacc); tx(x, fM(Math.abs(due)), IMG.W - 32, y + sepY + 38, F(600, 26), IMG.onacc, "right");
   footer(x, h); return c;
 }
-function imgMake(s){ imgTheme(); return s.kind === "week" ? imgWeek(s.ref) : s.kind === "month" ? imgMonth(s.ref) : imgPay(s.pm, s.ref); }
-function imgName(s){ const n = (D.settings.name || "nanny").replace(/[^\p{L}\p{N}]+/gu, "_"); return s.kind === "week" ? `grafik_${n}_${weekStart(s.ref)}.png` : s.kind === "month" ? `grafik_${n}_${s.ref.slice(0, 7)}.png` : `zarplata_${n}_${s.pm === "week" ? weekStart(s.ref) : s.ref.slice(0, 7)}.png`; }
+function imgMake(s){ imgTheme(); return s.kind === "week" ? imgWeek(s.ref) : s.kind === "month" ? imgMonth(s.ref) : imgPay(s.pm, s.pm === "pay" ? s.pidx || 0 : s.ref); }
+function imgName(s){ const n = (D.settings.name || "nanny").replace(/[^\p{L}\p{N}]+/gu, "_"); return s.kind === "week" ? `grafik_${n}_${weekStart(s.ref)}.png` : s.kind === "month" ? `grafik_${n}_${s.ref.slice(0, 7)}.png` : s.pm === "pay" ? (q => `zarplata_${n}_${q.from}_${q.to}.png`)(period("pay", s.pidx)) : `zarplata_${n}_${s.pm === "week" ? weekStart(s.ref) : s.ref.slice(0, 7)}.png`; }
 function imgRefresh(){
   if (!SH || SH.type !== "img") return;
   const c = imgMake(SH); SH.blob = null;
@@ -1172,7 +1221,7 @@ function openShift(id, date){
 const ACT = {
   theme(el){ try { localStorage.setItem("nanny.theme", el.dataset.v); } catch (e) {} applyTheme(); vib(); render(true); },
   tab(el){ const ch = UI.tab !== el.dataset.v; UI.tab = el.dataset.v; if (ch) navPush(); vib(); scrollTo(0, 0); render(); },
-  segr(el){ setBind(el.dataset.b, el.dataset.v); if (el.dataset.b === "cv") { try { localStorage.setItem("nanny.calview", el.dataset.v); } catch (e) {} } render(true); },
+  segr(el){ setBind(el.dataset.b, el.dataset.v); if (el.dataset.b === "sm") UI.pidx = 0; if (el.dataset.b === "cv") { try { localStorage.setItem("nanny.calview", el.dataset.v); } catch (e) {} } render(true); },
   sseg(el){ setBind(el.dataset.b, el.dataset.v); if (SH.type === "pay" && !SH.id) SH.title = SH.x.kind === "advance" ? "Выдать аванс" : "Выплата зарплаты"; if (SH.type === "shift" && el.dataset.b === "sh.x.kind") { const n = D.settings.norms, x = SH.x; x.norm = x.kind === "custom" ? spanHours(x.start, x.end) : x.kind === "day" ? +n.day : +n.evening; } renderSheet(); },
   scr(el){ UI.scr = el.dataset.v; navPush(); UI.cr.err = UI.jn.err = ""; render(); },
   close(){ closeSheet(); },
@@ -1213,14 +1262,16 @@ const ACT = {
   delOff(){ if (!confirm("Удалить?")) return; write(`off/${SH.id}`, null); toast("Удалено"); closeSheet(); render(true); },
   day(el){ UI.sel = el.dataset.v; if (UI.sel.slice(0, 7) !== UI.cal.slice(0, 7)) UI.cal = monthStart(UI.sel); vib(); render(true); },
   mon(el){ const v = +el.dataset.v; if (!v) { UI.cal = monthStart(today()); UI.sel = today(); } else UI.cal = addMonths(UI.cal, v); render(true); },
-  per(el){ const v = +el.dataset.v; UI.sref = UI.sm === "week" ? addDays(UI.sref, 7 * v) : addMonths(UI.sref, v); render(true); },
+  per(el){ const v = +el.dataset.v; if (UI.sm === "pay") { UI.pidx = Math.max(0, UI.pidx - v); return render(true); } UI.sref = UI.sm === "week" ? addDays(UI.sref, 7 * v) : addMonths(UI.sref, v); render(true); },
   advance(){ openSheet({ type: "pay", x: { kind: "advance", amount: "", date: today(), note: "" }, title: "Выдать аванс", right: "Выдать", rightAct: "savePay" }); },
-  payAll(){ const B = balance(); openSheet({ type: "pay", x: { kind: "salary", amount: String(Math.round(B.due)), date: today(), note: "" }, title: "Выплата", right: "Выдать", rightAct: "savePay" }); },
+  payAll(){ const B = balance(); openSheet({ type: "pay", x: { kind: "salary", amount: String(Math.round(B.due)), date: today(), upTo: today(), note: "" }, title: "Выплата", right: "Выдать", rightAct: "savePay" }); },
   editPay(el){ const p = D.pays[el.dataset.id]; openSheet({ type: "pay", id: el.dataset.id, x: { ...p, amount: String(p.amount) }, title: PAYK[p.kind] || "Выплата", right: "Готово", rightAct: "savePay" }); },
   payPart(el){ const B = balance(), base = B.due + (SH.id ? +D.pays[SH.id].amount : 0); SH.x.amount = String(Math.max(0, Math.round(base * +el.dataset.v))); renderSheet(); },
   savePay(){
     const x = SH.x, a = Math.round(num(x.amount) * 100) / 100; if (!(a > 0)) return toast("Введите сумму");
-    write(`pays/${SH.id || rid()}`, { kind: x.kind, amount: a, date: x.date || today(), note: String(x.note || "").trim(), at: x.at || Date.now() }); vib();
+    const pay = { kind: x.kind, amount: a, date: x.date || today(), note: String(x.note || "").trim(), at: x.at || Date.now() };
+    if (x.kind === "salary") pay.upTo = x.upTo || pay.date;
+    write(`pays/${SH.id || rid()}`, pay); vib();
     toast(SH.id ? "Выплата сохранена" : `${PAYK[x.kind]} ${fM(a)} выдан${x.kind === "salary" ? "а" : ""}`); closeSheet(); render(true);
   },
   delPay(){ if (!confirm("Удалить эту выплату?")) return; write(`pays/${SH.id}`, null); toast("Выплата удалена"); closeSheet(); render(true); },
@@ -1283,9 +1334,9 @@ const ACT = {
     UI.tab = j.role === "mgr" ? "shifts" : "cal"; UI.jn = { link: "", role: "nanny", pin: "", err: "", data: null, url: "", room: "" };
     startLive(); render(); toast(j.role === "mgr" ? "Вы вошли как руководитель" : `Вы вошли как ${d.settings.name}`);
   },
-  export(el){ openSheet({ type: "img", kind: el.dataset.v || "month", pm: UI.sm === "week" ? "week" : "month", ref: el.dataset.v === "pay" ? UI.sref : UI.tab === "cal" ? (el.dataset.v === "week" ? UI.sel : UI.cal) : today(), title: "Поделиться", left: "Закрыть", after: imgRefresh }); },
+  export(el){ openSheet({ type: "img", kind: el.dataset.v || "month", pm: UI.sm === "week" ? "week" : "pay", pidx: UI.sm === "pay" ? UI.pidx : 0, ref: el.dataset.v === "pay" ? UI.sref : UI.tab === "cal" ? (el.dataset.v === "week" ? UI.sel : UI.cal) : today(), title: "Поделиться", left: "Закрыть", after: imgRefresh }); },
   imgKind(el){ setBind(el.dataset.b, el.dataset.v); renderSheet(); },
-  imgPer(el){ const v = +el.dataset.v; SH.ref = (SH.kind === "week" || (SH.kind === "pay" && SH.pm === "week")) ? addDays(SH.ref, 7 * v) : addMonths(SH.ref, v); renderSheet(); },
+  imgPer(el){ const v = +el.dataset.v; if (SH.kind === "pay" && SH.pm === "pay") { SH.pidx = Math.max(0, (SH.pidx || 0) - v); return renderSheet(); } SH.ref = (SH.kind === "week" || (SH.kind === "pay" && SH.pm === "week")) ? addDays(SH.ref, 7 * v) : addMonths(SH.ref, v); renderSheet(); },
   async imgShare(){
     const b = SH.blob || await SH.blobP, name = imgName(SH);
     const file = new File([b], name, { type: "image/png" });
@@ -1363,7 +1414,13 @@ $("#fileImp").addEventListener("change", async e => {
 /* =================== PWA =================== */
 if (PWA.web) {
   if (!document.querySelector('link[rel="manifest"]')) { const l = document.createElement("link"); l.rel = "manifest"; l.href = "manifest.webmanifest"; document.head.appendChild(l); }
-  if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(r => r.update()).catch(() => {}));
+  if ("serviceWorker" in navigator) {
+    // Когда на сайте появилась новая версия, страница один раз перезагружается сама
+    let had = !!navigator.serviceWorker.controller, reloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => { if (had && !reloaded) { reloaded = true; location.reload(); } had = true; });
+    addEventListener("load", () => navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(r => r.update()).catch(() => {}));
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => {}); });
+  }
 }
 addEventListener("beforeinstallprompt", e => { e.preventDefault(); PWA.deferred = e; if (UI.tab === "more") render(true); });
 addEventListener("appinstalled", () => { PWA.deferred = null; toast("Приложение установлено"); if (UI.tab === "more") render(true); });
